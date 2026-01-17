@@ -24,9 +24,9 @@
 - [x] Add buffer lifetime guidance and pinning helpers for async use.
 
 ## Phase 4: Higher-Level Workflows
-- [ ] Add batched submit/wait helpers and CQE processing patterns.
-- [ ] Add multishot helpers where appropriate (e.g. accept/recv).
-- [ ] Provide examples and tests for typical workflows.
-- [ ] Add unit tests for batched workflows and multishot patterns.
-- [ ] Add README examples for file async/sync workflows.
-- [ ] Add Linux-only CI/test scaffolding with temp-file fixtures.
+- [x] Add batched submit/wait helpers and CQE processing patterns.
+- [x] Add multishot helpers where appropriate (e.g. accept/recv).
+- [x] Provide examples and tests for typical workflows.
+- [x] Add unit tests for batched workflows and multishot patterns.
+- [x] Add README examples for file async/sync workflows.
+- [x] Add Linux-only CI/test scaffolding with temp-file fixtures.

@@ -40,6 +40,7 @@ else
         statxbuf = prep_statx!(sqe_entry, -100, "tmpfile", st; flags=0, mask=0)
         @test statxbuf[end] == 0x00
         prep_poll_add!(sqe_entry, 0, POLLIN | POLLOUT)
+        poll_multishot!(sqe_entry)
         prep_poll_remove!(sqe_entry, 42)
         ts = Ref(kernel_timespec(0, 1))
         prep_timeout!(sqe_entry, ts; count=0, flags=0)
@@ -47,6 +48,36 @@ else
         prep_timeout_update!(sqe_entry, ts, 42; flags=0)
         prep_cancel!(sqe_entry, 42; flags=0)
         prep_cancel_fd!(sqe_entry, 0; flags=0)
+        close(ring)
+    end
+
+    @testset "Batch helpers" begin
+        ring = Ring(4)
+        sqe1 = sqe(ring)
+        sqe2 = sqe(ring)
+        @test sqe1 !== nothing
+        @test sqe2 !== nothing
+        (sqe1 === nothing || sqe2 === nothing) && return
+        prep_nop!(sqe1)
+        prep_nop!(sqe2)
+        set_data!(sqe1, 1)
+        set_data!(sqe2, 2)
+        results = submit_and_wait_cqes!(ring, 2)
+        @test length(results) == 2
+        close(ring)
+    end
+
+    @testset "Sync file ops" begin
+        path, io = mktemp()
+        write(io, "hello")
+        close(io)
+        ring = Ring(8)
+        fd = openat!(ring, -100, path; flags=0, mode=0)
+        buf = Vector{UInt8}(undef, 5)
+        n = Liburing.read!(ring, fd, buf; offset=0)
+        @test n == 5
+        @test String(buf) == "hello"
+        close_fd!(ring, fd)
         close(ring)
     end
 

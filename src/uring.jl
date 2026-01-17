@@ -289,10 +289,53 @@ function drain_cqes!(ring::Ring; max::Integer=32)
     return total
 end
 
+"""
+    drain_results!(ring; max=32) -> Vector{CqeResult}
+
+Drain available CQEs, snapshot them, mark them seen, and return the results.
+"""
+function drain_results!(ring::Ring; max::Integer=32)
+    results = CqeResult[]
+    while true
+        cqes = peek_cqes(ring; max=max)
+        isempty(cqes) && break
+        for cqe in cqes
+            push!(results, cqe_snapshot(cqe))
+            seen!(ring, cqe)
+        end
+    end
+    return results
+end
+
 function wait_cqe!(ring::Ring)
     cqe_ref = Ref{Ptr{LiburingC.io_uring_cqe}}()
     _check(LiburingC.io_uring_wait_cqe(ring, cqe_ref), :io_uring_wait_cqe)
     return CQE(cqe_ref[])
+end
+
+"""
+    wait_cqes!(ring, count) -> Vector{CqeResult}
+
+Wait for `count` CQEs, snapshot them, mark them seen, and return the results.
+"""
+function wait_cqes!(ring::Ring, count::Integer)
+    results = Vector{CqeResult}(undef, count)
+    for i in 1:count
+        cqe = wait_cqe!(ring)
+        results[i] = cqe_snapshot(cqe)
+        seen!(ring, cqe)
+    end
+    return results
+end
+
+"""
+    submit_and_wait_cqes!(ring, count) -> Vector{CqeResult}
+
+Submit queued SQEs and wait for `count` CQEs.
+"""
+function submit_and_wait_cqes!(ring::Ring, count::Integer)
+    submit!(ring)
+    return wait_cqes!(ring, count)
 end
 
 function try_wait_cqe!(ring::Ring)
@@ -565,6 +608,16 @@ function prep_fsync!(sqe::SQE, fd::Integer; flags::Integer=0)
 end
 
 """
+    prep_nop!(sqe)
+
+Queue a no-op request.
+"""
+function prep_nop!(sqe::SQE)
+    LiburingC.io_uring_prep_nop(sqe.ptr)
+    return sqe
+end
+
+"""
     prep_fallocate!(sqe, fd; mode=0, offset=0, length=0)
 
 Queue a fallocate operation for `fd`.
@@ -598,6 +651,27 @@ Queue a poll add operation for `fd` with the given poll mask.
 """
 function prep_poll_add!(sqe::SQE, fd::Integer, mask::Integer)
     LiburingC.io_uring_prep_poll_add(sqe.ptr, Cint(fd), Cuint(mask))
+    return sqe
+end
+
+"""
+    poll_flags!(sqe, flags)
+
+Set poll-add flags (stored in `sqe.len`).
+"""
+function poll_flags!(sqe::SQE, flags::Integer)
+    unsafe_store!(getproperty(sqe.ptr, :len), _U32(flags))
+    return sqe
+end
+
+"""
+    poll_multishot!(sqe)
+
+Enable multishot polling on a prepared poll SQE.
+"""
+function poll_multishot!(sqe::SQE)
+    cur = unsafe_load(getproperty(sqe.ptr, :len))
+    unsafe_store!(getproperty(sqe.ptr, :len), cur | _U32(LiburingC.IORING_POLL_ADD_MULTI))
     return sqe
 end
 
@@ -667,10 +741,10 @@ end
 Submit a single read and wait for completion, returning the result.
 """
 function read!(ring::Ring, fd::Integer, buf::AbstractVector{UInt8}; offset::Integer=0)
-    sqe = sqe(ring)
-    sqe === nothing && throw(ArgumentError("no SQE available"))
+    sqe_entry = sqe(ring)
+    sqe_entry === nothing && throw(ArgumentError("no SQE available"))
     GC.@preserve buf begin
-        prep_read!(sqe, fd, buf; offset=offset)
+        prep_read!(sqe_entry, fd, buf; offset=offset)
         submit_and_wait!(ring, 1)
         cqe = wait_cqe!(ring)
         res = result(cqe)
@@ -688,10 +762,10 @@ read!(ring::Ring, io::IO, buf::AbstractVector{UInt8}; offset::Integer=0) =
 Submit a single write and wait for completion, returning the result.
 """
 function write!(ring::Ring, fd::Integer, buf::AbstractVector{UInt8}; offset::Integer=0)
-    sqe = sqe(ring)
-    sqe === nothing && throw(ArgumentError("no SQE available"))
+    sqe_entry = sqe(ring)
+    sqe_entry === nothing && throw(ArgumentError("no SQE available"))
     GC.@preserve buf begin
-        prep_write!(sqe, fd, buf; offset=offset)
+        prep_write!(sqe_entry, fd, buf; offset=offset)
         submit_and_wait!(ring, 1)
         cqe = wait_cqe!(ring)
         res = result(cqe)
@@ -709,9 +783,9 @@ write!(ring::Ring, io::IO, buf::AbstractVector{UInt8}; offset::Integer=0) =
 Submit a single vectored read and wait for completion.
 """
 function readv!(ring::Ring, fd::Integer, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0)
-    sqe = sqe(ring)
-    sqe === nothing && throw(ArgumentError("no SQE available"))
-    iovecs = prep_readv!(sqe, fd, bufs; offset=offset)
+    sqe_entry = sqe(ring)
+    sqe_entry === nothing && throw(ArgumentError("no SQE available"))
+    iovecs = prep_readv!(sqe_entry, fd, bufs; offset=offset)
     GC.@preserve bufs iovecs begin
         submit_and_wait!(ring, 1)
         cqe = wait_cqe!(ring)
@@ -727,9 +801,9 @@ end
 Submit a single vectored write and wait for completion.
 """
 function writev!(ring::Ring, fd::Integer, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0)
-    sqe = sqe(ring)
-    sqe === nothing && throw(ArgumentError("no SQE available"))
-    iovecs = prep_writev!(sqe, fd, bufs; offset=offset)
+    sqe_entry = sqe(ring)
+    sqe_entry === nothing && throw(ArgumentError("no SQE available"))
+    iovecs = prep_writev!(sqe_entry, fd, bufs; offset=offset)
     GC.@preserve bufs iovecs begin
         submit_and_wait!(ring, 1)
         cqe = wait_cqe!(ring)
@@ -745,9 +819,9 @@ end
 Submit a single openat request and wait for completion, returning the new fd.
 """
 function openat!(ring::Ring, dfd::Integer, path::AbstractString; flags::Integer=0, mode::Integer=0)
-    sqe = sqe(ring)
-    sqe === nothing && throw(ArgumentError("no SQE available"))
-    pathbuf = prep_openat!(sqe, dfd, path; flags=flags, mode=mode)
+    sqe_entry = sqe(ring)
+    sqe_entry === nothing && throw(ArgumentError("no SQE available"))
+    pathbuf = prep_openat!(sqe_entry, dfd, path; flags=flags, mode=mode)
     GC.@preserve pathbuf begin
         submit_and_wait!(ring, 1)
         cqe = wait_cqe!(ring)
@@ -763,9 +837,9 @@ end
 Submit a close request and wait for completion.
 """
 function close_fd!(ring::Ring, fd::Integer)
-    sqe = sqe(ring)
-    sqe === nothing && throw(ArgumentError("no SQE available"))
-    prep_close!(sqe, fd)
+    sqe_entry = sqe(ring)
+    sqe_entry === nothing && throw(ArgumentError("no SQE available"))
+    prep_close!(sqe_entry, fd)
     submit_and_wait!(ring, 1)
     cqe = wait_cqe!(ring)
     res = result(cqe)
@@ -779,9 +853,9 @@ end
 Submit an fsync request and wait for completion.
 """
 function fsync!(ring::Ring, fd::Integer; flags::Integer=0)
-    sqe = sqe(ring)
-    sqe === nothing && throw(ArgumentError("no SQE available"))
-    prep_fsync!(sqe, fd; flags=flags)
+    sqe_entry = sqe(ring)
+    sqe_entry === nothing && throw(ArgumentError("no SQE available"))
+    prep_fsync!(sqe_entry, fd; flags=flags)
     submit_and_wait!(ring, 1)
     cqe = wait_cqe!(ring)
     res = result(cqe)
@@ -795,9 +869,9 @@ end
 Submit a fallocate request and wait for completion.
 """
 function fallocate!(ring::Ring, fd::Integer; mode::Integer=0, offset::Integer=0, length::Integer=0)
-    sqe = sqe(ring)
-    sqe === nothing && throw(ArgumentError("no SQE available"))
-    prep_fallocate!(sqe, fd; mode=mode, offset=offset, length=length)
+    sqe_entry = sqe(ring)
+    sqe_entry === nothing && throw(ArgumentError("no SQE available"))
+    prep_fallocate!(sqe_entry, fd; mode=mode, offset=offset, length=length)
     submit_and_wait!(ring, 1)
     cqe = wait_cqe!(ring)
     res = result(cqe)
@@ -811,9 +885,9 @@ end
 Submit a statx request and wait for completion.
 """
 function statx!(ring::Ring, dfd::Integer, path::AbstractString, statx::Ref{Statx}; flags::Integer=0, mask::Integer=0)
-    sqe = sqe(ring)
-    sqe === nothing && throw(ArgumentError("no SQE available"))
-    pathbuf = prep_statx!(sqe, dfd, path, statx; flags=flags, mask=mask)
+    sqe_entry = sqe(ring)
+    sqe_entry === nothing && throw(ArgumentError("no SQE available"))
+    pathbuf = prep_statx!(sqe_entry, dfd, path, statx; flags=flags, mask=mask)
     GC.@preserve pathbuf statx begin
         submit_and_wait!(ring, 1)
         cqe = wait_cqe!(ring)
