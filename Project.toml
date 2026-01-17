@@ -1,0 +1,18 @@
+name = "Liburing"
+uuid = "baae71d1-6ca0-4829-a681-72d64208225e"
+version = "0.1.0"
+authors = ["Darryl Gamroth <dgamroth@rubus.ca>"]
+
+[deps]
+CEnum = "fa961155-64e5-5f13-b03f-caf6b980ea82"
+Liburing_jll = "6524598b-69a8-53ae-b017-622bece5ca95"
+
+[compat]
+CEnum = "0.5"
+Liburing_jll = "2"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
