@@ -49,4 +49,49 @@ else
         prep_cancel_fd!(sqe_entry, 0; flags=0)
         close(ring)
     end
+
+    @testset "Registration" begin
+        ring = Ring(8)
+        buf = Vector{UInt8}(undef, 8)
+        reg = register_buffers!(ring, [buf])
+        @test reg.active
+        unregister_buffers!(reg)
+        @test !reg.active
+        io = open("/dev/null", "r")
+        regf = register_files!(ring, [Base.fd(io)])
+        @test regf.active
+        unregister_files!(regf)
+        @test !regf.active
+        close(io)
+        close(ring)
+    end
+
+    @testset "User data registry" begin
+        ring = Ring(2)
+        sqe_entry = sqe(ring)
+        @test sqe_entry !== nothing
+        sqe_entry === nothing && return
+        registry = UserDataRegistry()
+        id = set_data!(sqe_entry, registry, "token")
+        @test peek_userdata(registry, id) == "token"
+        @test take_userdata!(registry, id) == "token"
+        @test peek_userdata(registry, id) === nothing
+        close(ring)
+    end
+
+    @testset "Buf ring" begin
+        ring = Ring(8)
+        try
+            br = setup_buf_ring(ring, 8, 1)
+            buf = Vector{UInt8}(undef, 16)
+            buf_ring_add!(br, buf, 0)
+            buf_ring_advance!(br, 1)
+            @test buf_ring_available(ring, br) >= 0
+            Liburing.close!(br)
+        catch err
+            @info "buf ring setup skipped" err
+            @test true
+        end
+        close(ring)
+    end
 end

@@ -17,11 +17,11 @@
 - [x] Add cancellation and timeout helpers for async flows.
 
 ## Phase 3: Registration and Buffering
-- [ ] Add registration APIs for fixed buffers and files.
-- [ ] Add support for buffer rings and buffer selection.
-- [ ] Provide safe `user_data` mapping utilities for Julia objects.
-- [ ] Add unit tests for registration APIs and buffer ring setup.
-- [ ] Add buffer lifetime guidance and pinning helpers for async use.
+- [x] Add registration APIs for fixed buffers and files.
+- [x] Add support for buffer rings and buffer selection.
+- [x] Provide safe `user_data` mapping utilities for Julia objects.
+- [x] Add unit tests for registration APIs and buffer ring setup.
+- [x] Add buffer lifetime guidance and pinning helpers for async use.
 
 ## Phase 4: Higher-Level Workflows
 - [ ] Add batched submit/wait helpers and CQE processing patterns.

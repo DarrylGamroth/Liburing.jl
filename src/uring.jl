@@ -167,6 +167,69 @@ struct Statx
     __spare3::NTuple{12, UInt64}
 end
 
+"""
+    Pinned
+
+Wrapper that keeps a value alive for the duration of async operations.
+"""
+struct Pinned{T}
+    value::T
+end
+
+pin(value) = Pinned(value)
+
+mutable struct UserDataRegistry
+    next::UInt64
+    items::Dict{UInt64, Any}
+end
+
+UserDataRegistry() = UserDataRegistry(1, Dict{UInt64, Any}())
+
+function register_userdata!(registry::UserDataRegistry, value)
+    id = registry.next
+    registry.next += 1
+    registry.items[id] = value
+    return id
+end
+
+function peek_userdata(registry::UserDataRegistry, id::UInt64)
+    return get(registry.items, id, nothing)
+end
+
+function take_userdata!(registry::UserDataRegistry, id::UInt64)
+    return pop!(registry.items, id, nothing)
+end
+
+function set_data!(sqe::SQE, registry::UserDataRegistry, value)
+    id = register_userdata!(registry, value)
+    set_data!(sqe, id)
+    return id
+end
+
+take_userdata!(registry::UserDataRegistry, cqe::CQE) = take_userdata!(registry, UInt64(data64(cqe)))
+
+mutable struct RegisteredBuffers
+    ring::Ring
+    buffers::Vector{AbstractVector{UInt8}}
+    iovecs::Vector{IOVec}
+    active::Bool
+end
+
+mutable struct RegisteredFiles
+    ring::Ring
+    fds::Vector{Cint}
+    active::Bool
+end
+
+mutable struct BufRing
+    ring::Ring
+    ptr::Ptr{LiburingC.io_uring_buf_ring}
+    entries::UInt32
+    group::Int32
+    closed::Bool
+    buffers::Dict{UInt16, AbstractVector{UInt8}}
+end
+
 function Base.getproperty(cqe::CQE, f::Symbol)
     f === :ptr && return getfield(cqe, :ptr)
     val = unsafe_load(cqe.ptr)
@@ -337,6 +400,88 @@ end
 
 ensure_opcode_supported(ring::Ring, op::LiburingC.io_uring_op; name::AbstractString="") =
     ensure_opcode_supported(ring, Integer(op); name=name)
+
+function register_buffers!(ring::Ring, buffers::AbstractVector{<:AbstractVector{UInt8}})
+    iovecs = _iovecs(buffers)
+    _check(LiburingC.io_uring_register_buffers(ring, pointer(iovecs), Cuint(length(iovecs))), :io_uring_register_buffers)
+    reg = RegisteredBuffers(ring, collect(buffers), iovecs, true)
+    finalizer(unregister_buffers!, reg)
+    return reg
+end
+
+function unregister_buffers!(reg::RegisteredBuffers)
+    reg.active || return nothing
+    _check(LiburingC.io_uring_unregister_buffers(reg.ring), :io_uring_unregister_buffers)
+    reg.active = false
+    return nothing
+end
+
+function register_files!(ring::Ring, fds::AbstractVector{<:Integer})
+    cfds = Cint.(fds)
+    _check(LiburingC.io_uring_register_files(ring, pointer(cfds), Cuint(length(cfds))), :io_uring_register_files)
+    reg = RegisteredFiles(ring, cfds, true)
+    finalizer(unregister_files!, reg)
+    return reg
+end
+
+register_files!(ring::Ring, fds::AbstractVector{<:Base.Libc.RawFD}) =
+    register_files!(ring, Cint[Base.cconvert(Cint, fd) for fd in fds])
+
+function unregister_files!(reg::RegisteredFiles)
+    reg.active || return nothing
+    _check(LiburingC.io_uring_unregister_files(reg.ring), :io_uring_unregister_files)
+    reg.active = false
+    return nothing
+end
+
+"""
+    setup_buf_ring(ring, entries, group; flags=0) -> BufRing
+
+Create and register a buffer ring.
+"""
+function setup_buf_ring(ring::Ring, entries::Integer, group::Integer; flags::Integer=0)
+    err = Ref{Cint}(0)
+    ptr = LiburingC.io_uring_setup_buf_ring(ring, Cuint(entries), Cint(group), Cuint(flags), err)
+    ptr == C_NULL && throw(SystemError("io_uring_setup_buf_ring", err[]))
+    br = BufRing(ring, ptr, UInt32(entries), Int32(group), false, Dict{UInt16, AbstractVector{UInt8}}())
+    finalizer(close!, br)
+    return br
+end
+
+function close!(br::BufRing)
+    (br.closed || !isopen(br.ring)) && return nothing
+    _check(LiburingC.io_uring_free_buf_ring(br.ring, br.ptr, Cuint(br.entries), Cint(br.group)), :io_uring_free_buf_ring)
+    br.closed = true
+    empty!(br.buffers)
+    return nothing
+end
+
+function buf_ring_add!(br::BufRing, buf::AbstractVector{UInt8}, bid::Integer; offset::Integer=0)
+    mask = LiburingC.io_uring_buf_ring_mask(_U32(br.entries))
+    LiburingC.io_uring_buf_ring_add(br.ptr, _buf_ptr(buf), Cuint(length(buf)), Cushort(bid), mask, Cint(offset))
+    br.buffers[UInt16(bid)] = buf
+    return br
+end
+
+function buf_ring_advance!(br::BufRing, count::Integer)
+    LiburingC.io_uring_buf_ring_advance(br.ptr, Cint(count))
+    return br
+end
+
+function buf_ring_cq_advance!(ring::Ring, br::BufRing, count::Integer)
+    LiburingC.io_uring_buf_ring_cq_advance(ring, br.ptr, Cint(count))
+    return br
+end
+
+function buf_ring_available(ring::Ring, br::BufRing)
+    return Int(LiburingC.io_uring_buf_ring_available(ring, br.ptr, Cushort(br.group)))
+end
+
+function select_buffer!(sqe::SQE, group::Integer)
+    add_sqe_flags!(sqe, LiburingC.IOSQE_BUFFER_SELECT)
+    unsafe_store!(getproperty(sqe.ptr, :buf_group), _U16(group))
+    return sqe
+end
 
 """
     prep_read!(sqe, fd, buf; offset=0)
