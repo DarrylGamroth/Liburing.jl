@@ -167,17 +167,6 @@ struct Statx
     __spare3::NTuple{12, UInt64}
 end
 
-"""
-    Pinned
-
-Wrapper that keeps a value alive for the duration of async operations.
-"""
-struct Pinned{T}
-    value::T
-end
-
-pin(value) = Pinned(value)
-
 mutable struct UserDataRegistry
     next::UInt64
     items::Dict{UInt64, Any}
@@ -229,6 +218,15 @@ mutable struct BufRing
     closed::Bool
     buffers::Dict{UInt16, AbstractVector{UInt8}}
 end
+
+Base.isopen(reg::RegisteredBuffers) = reg.active
+Base.isopen(reg::RegisteredFiles) = reg.active
+
+Base.close(reg::RegisteredBuffers) = unregister_buffers!(reg)
+Base.close(reg::RegisteredFiles) = unregister_files!(reg)
+
+Base.isopen(br::BufRing) = !br.closed
+Base.close(br::BufRing) = close!(br)
 
 function Base.getproperty(cqe::CQE, f::Symbol)
     f === :ptr && return getfield(cqe, :ptr)
