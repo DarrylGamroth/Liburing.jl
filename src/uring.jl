@@ -8,6 +8,7 @@ const POLLOUT = 0x0004
 const POLLERR = 0x0008
 const POLLHUP = 0x0010
 const POLLNVAL = 0x0020
+const AT_FDCWD = -100
 
 @inline function _iscontiguous(buf::AbstractVector{UInt8})
     if hasmethod(Base.iscontiguous, Tuple{typeof(buf)})
@@ -78,6 +79,17 @@ mutable struct Ring
 end
 
 """
+    UringFile
+
+IO wrapper that associates a file descriptor with an io_uring ring.
+"""
+mutable struct UringFile <: IO
+    ring::Ring
+    fd::Cint
+    closed::Bool
+end
+
+"""
     Ring(entries; flags=0, params=nothing)
 
 Create and initialize an io_uring instance. If `params` is provided, it must be
@@ -95,11 +107,19 @@ function Ring(entries::Integer; flags::Integer=0, params::Union{Nothing, Ref{Lib
     return ring
 end
 
+function UringFile(ring::Ring, fd::Integer)
+    io = UringFile(ring, Cint(fd), false)
+    finalizer(close, io)
+    return io
+end
+
 Base.cconvert(::Type{Ptr{LiburingC.io_uring}}, ring::Ring) = ring.handle
 Base.unsafe_convert(::Type{Ptr{LiburingC.io_uring}}, ring::Ring) =
     Base.unsafe_convert(Ptr{LiburingC.io_uring}, ring.handle)
 
 Base.isopen(ring::Ring) = !ring.closed
+
+Base.isopen(io::UringFile) = !io.closed
 
 function close!(ring::Ring)
     ring.closed && return nothing
@@ -109,6 +129,15 @@ function close!(ring::Ring)
 end
 
 Base.close(ring::Ring) = close!(ring)
+
+function Base.close(io::UringFile)
+    io.closed && return nothing
+    isopen(io.ring) && close_fd!(io.ring, io.fd)
+    io.closed = true
+    return nothing
+end
+
+Base.fd(io::UringFile) = io.fd
 
 """
     SQE
@@ -132,6 +161,10 @@ struct CqeResult
     user_data::UInt64
     res::Int32
     flags::UInt32
+end
+
+struct CompletionStream
+    ring::Ring
 end
 
 struct StatxTimestamp
@@ -173,6 +206,20 @@ mutable struct UserDataRegistry
 end
 
 UserDataRegistry() = UserDataRegistry(1, Dict{UInt64, Any}())
+
+Base.getindex(registry::UserDataRegistry, id::Integer) =
+    registry.items[UInt64(id)]
+
+Base.setindex!(registry::UserDataRegistry, value, id::Integer) =
+    (registry.items[UInt64(id)] = value)
+
+Base.pop!(registry::UserDataRegistry, id::Integer, default=nothing) =
+    pop!(registry.items, UInt64(id), default)
+
+Base.haskey(registry::UserDataRegistry, id::Integer) =
+    haskey(registry.items, UInt64(id))
+
+Base.length(registry::UserDataRegistry) = length(registry.items)
 
 function register_userdata!(registry::UserDataRegistry, value)
     id = registry.next
@@ -410,6 +457,16 @@ function start_cqe_loop(ring::Ring; channel_size::Integer=32)
         end
     end
     return channel, task
+end
+
+completions(ring::Ring) = CompletionStream(ring)
+
+function Base.iterate(stream::CompletionStream, state=nothing)
+    isopen(stream.ring) || return nothing
+    cqe = wait_cqe!(stream.ring)
+    snapshot = cqe_snapshot(cqe)
+    seen!(stream.ring, cqe)
+    return snapshot, nothing
 end
 
 """
@@ -775,12 +832,27 @@ end
 write!(ring::Ring, io::IO, buf::AbstractVector{UInt8}; offset::Integer=0) =
     write!(ring, Base.fd(io), buf; offset=offset)
 
+Base.read!(io::UringFile, buf::StridedVector{UInt8}) =
+    read!(io.ring, io.fd, buf; offset=0)
+
+Base.read!(io::UringFile, buf::AbstractVector{UInt8}) =
+    read!(io.ring, io.fd, buf; offset=0)
+
+Base.read!(io::UringFile, bufs::AbstractVector{<:AbstractVector{UInt8}}) =
+    read!(io.ring, io.fd, bufs; offset=0)
+
+Base.write(io::UringFile, buf::AbstractVector{UInt8}) =
+    write!(io.ring, io.fd, buf; offset=0)
+
+Base.write(io::UringFile, bufs::AbstractVector{<:AbstractVector{UInt8}}) =
+    write!(io.ring, io.fd, bufs; offset=0)
+
 """
-    readv!(ring, fd, bufs; offset=0) -> Int
+    read!(ring, fd, bufs; offset=0) -> Int
 
 Submit a single vectored read and wait for completion.
 """
-function readv!(ring::Ring, fd::Integer, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0)
+function read!(ring::Ring, fd::Integer, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0)
     sqe_entry = sqe(ring)
     sqe_entry === nothing && throw(ArgumentError("no SQE available"))
     iovecs = prep_readv!(sqe_entry, fd, bufs; offset=offset)
@@ -793,12 +865,15 @@ function readv!(ring::Ring, fd::Integer, bufs::AbstractVector{<:AbstractVector{U
     end
 end
 
+read!(ring::Ring, io::IO, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0) =
+    read!(ring, Base.fd(io), bufs; offset=offset)
+
 """
-    writev!(ring, fd, bufs; offset=0) -> Int
+    write!(ring, fd, bufs; offset=0) -> Int
 
 Submit a single vectored write and wait for completion.
 """
-function writev!(ring::Ring, fd::Integer, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0)
+function write!(ring::Ring, fd::Integer, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0)
     sqe_entry = sqe(ring)
     sqe_entry === nothing && throw(ArgumentError("no SQE available"))
     iovecs = prep_writev!(sqe_entry, fd, bufs; offset=offset)
@@ -810,6 +885,15 @@ function writev!(ring::Ring, fd::Integer, bufs::AbstractVector{<:AbstractVector{
         return res
     end
 end
+
+write!(ring::Ring, io::IO, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0) =
+    write!(ring, Base.fd(io), bufs; offset=offset)
+
+readv!(ring::Ring, fd::Integer, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0) =
+    read!(ring, fd, bufs; offset=offset)
+
+writev!(ring::Ring, fd::Integer, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0) =
+    write!(ring, fd, bufs; offset=offset)
 
 """
     openat!(ring, dfd, path; flags=0, mode=0) -> Int
@@ -826,6 +910,20 @@ function openat!(ring::Ring, dfd::Integer, path::AbstractString; flags::Integer=
         fd = result(cqe)
         seen!(ring, cqe)
         return fd
+    end
+end
+
+function Base.open(ring::Ring, path::AbstractString; flags::Integer=0, mode::Integer=0, dfd::Integer=AT_FDCWD)
+    fd = openat!(ring, dfd, path; flags=flags, mode=mode)
+    return UringFile(ring, fd)
+end
+
+function Base.open(f::Function, ring::Ring, path::AbstractString; kwargs...)
+    io = Base.open(ring, path; kwargs...)
+    try
+        return f(io)
+    finally
+        close(io)
     end
 end
 

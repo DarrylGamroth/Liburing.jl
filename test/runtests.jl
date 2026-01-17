@@ -67,17 +67,33 @@ else
         close(ring)
     end
 
+    @testset "Completion stream" begin
+        ring = Ring(2)
+        sqe_entry = sqe(ring)
+        @test sqe_entry !== nothing
+        sqe_entry === nothing && return
+        prep_nop!(sqe_entry)
+        set_data!(sqe_entry, 99)
+        submit!(ring)
+        stream = completions(ring)
+        item = iterate(stream)
+        @test item !== nothing
+        result, _ = item
+        @test result.user_data == 99
+        close(ring)
+    end
+
     @testset "Sync file ops" begin
         path, io = mktemp()
         write(io, "hello")
         close(io)
         ring = Ring(8)
-        fd = openat!(ring, -100, path; flags=0, mode=0)
+        io = open(ring, path; flags=0, mode=0)
         buf = Vector{UInt8}(undef, 5)
-        n = Liburing.read!(ring, fd, buf; offset=0)
+        n = read!(io, buf)
         @test n == 5
         @test String(buf) == "hello"
-        close_fd!(ring, fd)
+        close(io)
         close(ring)
     end
 
@@ -107,6 +123,9 @@ else
         @test peek_userdata(registry, id) == "token"
         @test take_userdata!(registry, id) == "token"
         @test peek_userdata(registry, id) === nothing
+        registry[7] = "value"
+        @test registry[7] == "value"
+        @test pop!(registry, 7) == "value"
         close(ring)
     end
 
