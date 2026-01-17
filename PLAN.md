@@ -8,13 +8,13 @@
 - [x] Add kernel feature gating helpers (detect missing ops, friendly errors).
 
 ## Phase 2: Common Operations
-- [ ] Add prep helpers focused on file ops: `openat`, `close`, `readv`, `writev`, `fsync`, `statx`, `fallocate`.
-- [ ] Add poll helpers (`prep_poll_add!`, `prep_poll_remove!`) and expose common poll flags.
-- [ ] Add sync wrappers for file ops where it makes sense.
-- [ ] Add a minimal async completion loop (CQE processing task + channel or callback).
-- [ ] Expose helpers for common SQE flags (link, drain, async, fixed file).
-- [ ] Add unit tests for each prep helper with minimal smoke checks.
-- [ ] Add cancellation and timeout helpers for async flows.
+- [x] Add prep helpers focused on file ops: `openat`, `close`, `readv`, `writev`, `fsync`, `statx`, `fallocate`.
+- [x] Add poll helpers (`prep_poll_add!`, `prep_poll_remove!`) and expose common poll flags.
+- [x] Add sync wrappers for file ops where it makes sense.
+- [x] Add a minimal async completion loop (CQE processing task + channel or callback).
+- [x] Expose helpers for common SQE flags (link, drain, async, fixed file).
+- [x] Add unit tests for each prep helper with minimal smoke checks.
+- [x] Add cancellation and timeout helpers for async flows.
 
 ## Phase 3: Registration and Buffering
 - [ ] Add registration APIs for fixed buffers and files.

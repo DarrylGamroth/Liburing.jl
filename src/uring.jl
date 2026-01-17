@@ -1,7 +1,23 @@
 const _U64 = LiburingC.__u64
+const _U32 = LiburingC.__u32
+const _U16 = LiburingC.__u16
+const _S32 = LiburingC.__s32
+
+const POLLIN = 0x0001
+const POLLOUT = 0x0004
+const POLLERR = 0x0008
+const POLLHUP = 0x0010
+const POLLNVAL = 0x0020
+
+@inline function _iscontiguous(buf::AbstractVector{UInt8})
+    if hasmethod(Base.iscontiguous, Tuple{typeof(buf)})
+        return Base.iscontiguous(buf)
+    end
+    return buf isa StridedVector
+end
 
 @inline function _buf_ptr(buf::AbstractVector{UInt8})
-    Base.iscontiguous(buf) || throw(ArgumentError("buffer must be contiguous; use copy(buf) or collect(buf) to materialize a contiguous buffer"))
+    _iscontiguous(buf) || throw(ArgumentError("buffer must be contiguous; use copy(buf) or collect(buf) to materialize a contiguous buffer"))
     return pointer(buf)
 end
 
@@ -11,6 +27,39 @@ end
 Materialize `buf` as a contiguous `Vector{UInt8}` suitable for io_uring operations.
 """
 as_contiguous(buf::AbstractVector{UInt8}) = buf isa Vector{UInt8} ? buf : collect(buf)
+
+"""
+    cstr(path) -> Vector{UInt8}
+
+Return a NUL-terminated UTF-8 buffer for passing path strings to io_uring.
+Keep the returned buffer alive until the operation completes.
+"""
+function cstr(path::AbstractString)
+    buf = Vector{UInt8}(codeunits(path))
+    push!(buf, 0x00)
+    return buf
+end
+
+"""
+    kernel_timespec(sec, nsec=0) -> LiburingC.__kernel_timespec
+
+Construct a kernel timespec for timeout operations.
+"""
+kernel_timespec(sec::Integer, nsec::Integer=0) =
+    LiburingC.__kernel_timespec(Int64(sec), Clonglong(nsec))
+
+struct IOVec
+    base::Ptr{Cvoid}
+    len::Csize_t
+end
+
+@inline function _iovecs(buffers::AbstractVector{<:AbstractVector{UInt8}})
+    vecs = Vector{IOVec}(undef, length(buffers))
+    for (i, buf) in pairs(buffers)
+        vecs[i] = IOVec(_buf_ptr(buf), Csize_t(length(buf)))
+    end
+    return vecs
+end
 
 @inline function _check(rc::Integer, func::Symbol)
     rc < 0 && throw(SystemError(String(func), -rc))
@@ -77,6 +126,45 @@ Wrapper around a completion queue entry pointer.
 """
 struct CQE
     ptr::Ptr{LiburingC.io_uring_cqe}
+end
+
+struct CqeResult
+    user_data::UInt64
+    res::Int32
+    flags::UInt32
+end
+
+struct StatxTimestamp
+    tv_sec::Int64
+    tv_nsec::_U32
+    __reserved::_S32
+end
+
+struct Statx
+    stx_mask::_U32
+    stx_blksize::_U32
+    stx_attributes::UInt64
+    stx_nlink::_U32
+    stx_uid::_U32
+    stx_gid::_U32
+    stx_mode::_U16
+    __spare0::NTuple{1, _U16}
+    stx_ino::UInt64
+    stx_size::UInt64
+    stx_blocks::UInt64
+    stx_attributes_mask::UInt64
+    stx_atime::StatxTimestamp
+    stx_btime::StatxTimestamp
+    stx_ctime::StatxTimestamp
+    stx_mtime::StatxTimestamp
+    stx_rdev_major::_U32
+    stx_rdev_minor::_U32
+    stx_dev_major::_U32
+    stx_dev_minor::_U32
+    stx_mnt_id::UInt64
+    stx_dio_mem_align::UInt64
+    stx_dio_offset_align::UInt64
+    __spare3::NTuple{12, UInt64}
 end
 
 function Base.getproperty(cqe::CQE, f::Symbol)
@@ -171,8 +259,54 @@ function set_data!(sqe::SQE, data::Integer)
     return sqe
 end
 
+function set_sqe_flags!(sqe::SQE, flags::Integer)
+    LiburingC.io_uring_sqe_set_flags(sqe.ptr, Cuint(flags))
+    return sqe
+end
+
+function add_sqe_flags!(sqe::SQE, flags::Integer)
+    cur = unsafe_load(getproperty(sqe.ptr, :flags))
+    unsafe_store!(getproperty(sqe.ptr, :flags), cur | UInt8(flags))
+    return sqe
+end
+
+link_sqe!(sqe::SQE) = add_sqe_flags!(sqe, LiburingC.IOSQE_IO_LINK)
+drain_sqe!(sqe::SQE) = add_sqe_flags!(sqe, LiburingC.IOSQE_IO_DRAIN)
+async_sqe!(sqe::SQE) = add_sqe_flags!(sqe, LiburingC.IOSQE_ASYNC)
+fixed_file_sqe!(sqe::SQE) = add_sqe_flags!(sqe, LiburingC.IOSQE_FIXED_FILE)
+
 data64(cqe::CQE) = LiburingC.io_uring_cqe_get_data64(cqe.ptr)
 data(cqe::CQE) = LiburingC.io_uring_cqe_get_data(cqe.ptr)
+
+"""
+    cqe_snapshot(cqe) -> CqeResult
+
+Copy CQE fields into a standalone result value.
+"""
+cqe_snapshot(cqe::CQE) = CqeResult(UInt64(cqe.user_data), Int32(cqe.res), UInt32(cqe.flags))
+
+"""
+    start_cqe_loop(ring; channel_size=32) -> (Channel{CqeResult}, Task)
+
+Start a background task that waits for CQEs, snapshots them, marks them seen,
+and forwards results onto a channel.
+"""
+function start_cqe_loop(ring::Ring; channel_size::Integer=32)
+    channel = Channel{CqeResult}(channel_size)
+    task = @async begin
+        try
+            while isopen(ring)
+                cqe = wait_cqe!(ring)
+                snapshot = cqe_snapshot(cqe)
+                seen!(ring, cqe)
+                put!(channel, snapshot)
+            end
+        finally
+            close(channel)
+        end
+    end
+    return channel, task
+end
 
 """
     opcode_supported(ring, op) -> Bool
@@ -215,12 +349,170 @@ function prep_read!(sqe::SQE, fd::Integer, buf::AbstractVector{UInt8}; offset::I
 end
 
 """
+    prep_readv!(sqe, fd, bufs; offset=0) -> Vector{IOVec}
+
+Queue a vectored read into `bufs`. Returns the iovec array which must be kept
+alive along with the buffers until completion.
+"""
+function prep_readv!(sqe::SQE, fd::Integer, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0)
+    iovecs = _iovecs(bufs)
+    LiburingC.io_uring_prep_readv(sqe.ptr, Cint(fd), pointer(iovecs), Cuint(length(iovecs)), _U64(offset))
+    return iovecs
+end
+
+"""
     prep_write!(sqe, fd, buf; offset=0)
 
 Queue a write from `buf`. `buf` must be contiguous and kept alive until completion.
 """
 function prep_write!(sqe::SQE, fd::Integer, buf::AbstractVector{UInt8}; offset::Integer=0)
     LiburingC.io_uring_prep_write(sqe.ptr, Cint(fd), _buf_ptr(buf), Cuint(length(buf)), _U64(offset))
+    return sqe
+end
+
+"""
+    prep_writev!(sqe, fd, bufs; offset=0) -> Vector{IOVec}
+
+Queue a vectored write from `bufs`. Returns the iovec array which must be kept
+alive along with the buffers until completion.
+"""
+function prep_writev!(sqe::SQE, fd::Integer, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0)
+    iovecs = _iovecs(bufs)
+    LiburingC.io_uring_prep_writev(sqe.ptr, Cint(fd), pointer(iovecs), Cuint(length(iovecs)), _U64(offset))
+    return iovecs
+end
+
+"""
+    prep_openat!(sqe, dfd, path; flags=0, mode=0) -> Vector{UInt8}
+
+Queue an openat operation. Returns a NUL-terminated path buffer that must be
+kept alive until completion.
+"""
+function prep_openat!(sqe::SQE, dfd::Integer, path::AbstractString; flags::Integer=0, mode::Integer=0)
+    buf = cstr(path)
+    return prep_openat!(sqe, dfd, buf; flags=flags, mode=mode)
+end
+
+function prep_openat!(sqe::SQE, dfd::Integer, path::Vector{UInt8}; flags::Integer=0, mode::Integer=0)
+    path[end] == 0x00 || throw(ArgumentError("path must be NUL-terminated"))
+    LiburingC.io_uring_prep_openat(sqe.ptr, Cint(dfd), pointer(path), Cint(flags), LiburingC.mode_t(mode))
+    return path
+end
+
+"""
+    prep_close!(sqe, fd)
+
+Queue a close operation for `fd`.
+"""
+function prep_close!(sqe::SQE, fd::Integer)
+    LiburingC.io_uring_prep_close(sqe.ptr, Cint(fd))
+    return sqe
+end
+
+"""
+    prep_fsync!(sqe, fd; flags=0)
+
+Queue an fsync operation for `fd`.
+"""
+function prep_fsync!(sqe::SQE, fd::Integer; flags::Integer=0)
+    LiburingC.io_uring_prep_fsync(sqe.ptr, Cint(fd), Cuint(flags))
+    return sqe
+end
+
+"""
+    prep_fallocate!(sqe, fd; mode=0, offset=0, length=0)
+
+Queue a fallocate operation for `fd`.
+"""
+function prep_fallocate!(sqe::SQE, fd::Integer; mode::Integer=0, offset::Integer=0, length::Integer=0)
+    LiburingC.io_uring_prep_fallocate(sqe.ptr, Cint(fd), Cint(mode), _U64(offset), _U64(length))
+    return sqe
+end
+
+"""
+    prep_statx!(sqe, dfd, path, statx; flags=0, mask=0) -> Vector{UInt8}
+
+Queue a statx operation. Returns a NUL-terminated path buffer that must be kept
+alive until completion.
+"""
+function prep_statx!(sqe::SQE, dfd::Integer, path::AbstractString, statx::Ref{Statx}; flags::Integer=0, mask::Integer=0)
+    buf = cstr(path)
+    return prep_statx!(sqe, dfd, buf, statx; flags=flags, mask=mask)
+end
+
+function prep_statx!(sqe::SQE, dfd::Integer, path::Vector{UInt8}, statx::Ref{Statx}; flags::Integer=0, mask::Integer=0)
+    path[end] == 0x00 || throw(ArgumentError("path must be NUL-terminated"))
+    LiburingC.io_uring_prep_statx(sqe.ptr, Cint(dfd), pointer(path), Cint(flags), Cuint(mask), statx)
+    return path
+end
+
+"""
+    prep_poll_add!(sqe, fd, mask)
+
+Queue a poll add operation for `fd` with the given poll mask.
+"""
+function prep_poll_add!(sqe::SQE, fd::Integer, mask::Integer)
+    LiburingC.io_uring_prep_poll_add(sqe.ptr, Cint(fd), Cuint(mask))
+    return sqe
+end
+
+"""
+    prep_poll_remove!(sqe, user_data)
+
+Queue a poll remove operation that matches the given user_data.
+"""
+function prep_poll_remove!(sqe::SQE, user_data::Integer)
+    LiburingC.io_uring_prep_poll_remove(sqe.ptr, _U64(user_data))
+    return sqe
+end
+
+"""
+    prep_timeout!(sqe, ts; count=0, flags=0)
+
+Queue a timeout operation. `ts` is a `Ref{LiburingC.__kernel_timespec}`.
+"""
+function prep_timeout!(sqe::SQE, ts::Ref{LiburingC.__kernel_timespec}; count::Integer=0, flags::Integer=0)
+    LiburingC.io_uring_prep_timeout(sqe.ptr, ts, Cuint(count), Cuint(flags))
+    return sqe
+end
+
+"""
+    prep_timeout_remove!(sqe, user_data; flags=0)
+
+Queue a timeout removal operation matching the given user_data.
+"""
+function prep_timeout_remove!(sqe::SQE, user_data::Integer; flags::Integer=0)
+    LiburingC.io_uring_prep_timeout_remove(sqe.ptr, _U64(user_data), Cuint(flags))
+    return sqe
+end
+
+"""
+    prep_timeout_update!(sqe, ts, user_data; flags=0)
+
+Queue a timeout update operation.
+"""
+function prep_timeout_update!(sqe::SQE, ts::Ref{LiburingC.__kernel_timespec}, user_data::Integer; flags::Integer=0)
+    LiburingC.io_uring_prep_timeout_update(sqe.ptr, ts, _U64(user_data), Cuint(flags))
+    return sqe
+end
+
+"""
+    prep_cancel!(sqe, user_data; flags=0)
+
+Queue a cancellation operation for the given user_data.
+"""
+function prep_cancel!(sqe::SQE, user_data::Integer; flags::Integer=0)
+    LiburingC.io_uring_prep_cancel64(sqe.ptr, _U64(user_data), Cint(flags))
+    return sqe
+end
+
+"""
+    prep_cancel_fd!(sqe, fd; flags=0)
+
+Queue a cancellation operation for all requests matching `fd`.
+"""
+function prep_cancel_fd!(sqe::SQE, fd::Integer; flags::Integer=0)
+    LiburingC.io_uring_prep_cancel_fd(sqe.ptr, Cint(fd), Cuint(flags))
     return sqe
 end
 
@@ -265,3 +557,123 @@ end
 
 write!(ring::Ring, io::IO, buf::AbstractVector{UInt8}; offset::Integer=0) =
     write!(ring, Base.fd(io), buf; offset=offset)
+
+"""
+    readv!(ring, fd, bufs; offset=0) -> Int
+
+Submit a single vectored read and wait for completion.
+"""
+function readv!(ring::Ring, fd::Integer, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0)
+    sqe = sqe(ring)
+    sqe === nothing && throw(ArgumentError("no SQE available"))
+    iovecs = prep_readv!(sqe, fd, bufs; offset=offset)
+    GC.@preserve bufs iovecs begin
+        submit_and_wait!(ring, 1)
+        cqe = wait_cqe!(ring)
+        res = result(cqe)
+        seen!(ring, cqe)
+        return res
+    end
+end
+
+"""
+    writev!(ring, fd, bufs; offset=0) -> Int
+
+Submit a single vectored write and wait for completion.
+"""
+function writev!(ring::Ring, fd::Integer, bufs::AbstractVector{<:AbstractVector{UInt8}}; offset::Integer=0)
+    sqe = sqe(ring)
+    sqe === nothing && throw(ArgumentError("no SQE available"))
+    iovecs = prep_writev!(sqe, fd, bufs; offset=offset)
+    GC.@preserve bufs iovecs begin
+        submit_and_wait!(ring, 1)
+        cqe = wait_cqe!(ring)
+        res = result(cqe)
+        seen!(ring, cqe)
+        return res
+    end
+end
+
+"""
+    openat!(ring, dfd, path; flags=0, mode=0) -> Int
+
+Submit a single openat request and wait for completion, returning the new fd.
+"""
+function openat!(ring::Ring, dfd::Integer, path::AbstractString; flags::Integer=0, mode::Integer=0)
+    sqe = sqe(ring)
+    sqe === nothing && throw(ArgumentError("no SQE available"))
+    pathbuf = prep_openat!(sqe, dfd, path; flags=flags, mode=mode)
+    GC.@preserve pathbuf begin
+        submit_and_wait!(ring, 1)
+        cqe = wait_cqe!(ring)
+        fd = result(cqe)
+        seen!(ring, cqe)
+        return fd
+    end
+end
+
+"""
+    close_fd!(ring, fd) -> Int
+
+Submit a close request and wait for completion.
+"""
+function close_fd!(ring::Ring, fd::Integer)
+    sqe = sqe(ring)
+    sqe === nothing && throw(ArgumentError("no SQE available"))
+    prep_close!(sqe, fd)
+    submit_and_wait!(ring, 1)
+    cqe = wait_cqe!(ring)
+    res = result(cqe)
+    seen!(ring, cqe)
+    return res
+end
+
+"""
+    fsync!(ring, fd; flags=0) -> Int
+
+Submit an fsync request and wait for completion.
+"""
+function fsync!(ring::Ring, fd::Integer; flags::Integer=0)
+    sqe = sqe(ring)
+    sqe === nothing && throw(ArgumentError("no SQE available"))
+    prep_fsync!(sqe, fd; flags=flags)
+    submit_and_wait!(ring, 1)
+    cqe = wait_cqe!(ring)
+    res = result(cqe)
+    seen!(ring, cqe)
+    return res
+end
+
+"""
+    fallocate!(ring, fd; mode=0, offset=0, length=0) -> Int
+
+Submit a fallocate request and wait for completion.
+"""
+function fallocate!(ring::Ring, fd::Integer; mode::Integer=0, offset::Integer=0, length::Integer=0)
+    sqe = sqe(ring)
+    sqe === nothing && throw(ArgumentError("no SQE available"))
+    prep_fallocate!(sqe, fd; mode=mode, offset=offset, length=length)
+    submit_and_wait!(ring, 1)
+    cqe = wait_cqe!(ring)
+    res = result(cqe)
+    seen!(ring, cqe)
+    return res
+end
+
+"""
+    statx!(ring, dfd, path, statx; flags=0, mask=0) -> Statx
+
+Submit a statx request and wait for completion.
+"""
+function statx!(ring::Ring, dfd::Integer, path::AbstractString, statx::Ref{Statx}; flags::Integer=0, mask::Integer=0)
+    sqe = sqe(ring)
+    sqe === nothing && throw(ArgumentError("no SQE available"))
+    pathbuf = prep_statx!(sqe, dfd, path, statx; flags=flags, mask=mask)
+    GC.@preserve pathbuf statx begin
+        submit_and_wait!(ring, 1)
+        cqe = wait_cqe!(ring)
+        result(cqe)
+        seen!(ring, cqe)
+        return statx[]
+    end
+end
