@@ -11,6 +11,18 @@ const POLLNVAL = 0x0020
 const O_RDONLY = 0x0000
 const O_WRONLY = 0x0001
 const O_RDWR = 0x0002
+const O_CREAT = 0x0040
+const O_EXCL = 0x0080
+const O_TRUNC = 0x0200
+const O_APPEND = 0x0400
+const O_NONBLOCK = 0x0800
+const O_DSYNC = 0x1000
+const O_DIRECT = 0x4000
+const O_DIRECTORY = 0x10000
+const O_NOFOLLOW = 0x20000
+const O_CLOEXEC = 0x80000
+const __O_SYNC = 0x100000
+const O_SYNC = __O_SYNC | O_DSYNC
 const AT_FDCWD = -100
 
 import Dates
