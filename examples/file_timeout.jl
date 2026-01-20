@@ -4,21 +4,23 @@ if !Sys.islinux()
     error("io_uring is only supported on Linux.")
 end
 
+const O_RDWR = 0x0002
+
 path, tmp = mktemp()
 write(tmp, "hello")
 close(tmp)
 
 ring = Ring(8)
-io = open(ring, path; flags=0, mode=0)
+io = open(ring, path; flags=O_RDWR, mode=0)
 
 # Read with a linked timeout.
 buf = Vector{UInt8}(undef, 5)
-sqe = sqe(ring)
-sqe === nothing && error("no SQE available")
-prep_read!(sqe, fd(io), buf; offset=0)
-set_data!(sqe, 1)
+sqe_entry = sqe(ring)
+sqe_entry === nothing && error("no SQE available")
+prep_read!(sqe_entry, fd(io), buf; offset=0)
+set_data!(sqe_entry, 1)
 GC.@preserve buf begin
-    submit_with_timeout!(ring, sqe; timeout=0.5, timeout_user_data=2)
+    submit_with_timeout!(ring, sqe_entry; timeout=0.5, timeout_user_data=2)
     for res in wait_cqes!(ring, 2)
         @show res.user_data res.res
     end
