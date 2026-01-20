@@ -40,6 +40,14 @@ You can also pass the same knobs directly to `Ring`:
 ring = Ring(1024; sqpoll=true, sqpoll_idle_ms=200, sq_thread_cpu=2, cq_entries=2048)
 ```
 
+Flags can be combined explicitly:
+
+```julia
+flags = IORING_SETUP_SQPOLL | IORING_SETUP_CQSIZE | IORING_SETUP_SINGLE_ISSUER
+params = ring_params(; flags=flags, sqpoll_idle_ms=200, cq_entries=2048)
+ring = Ring(1024; params=params)
+```
+
 ## Async with a CQE channel
 
 `start_cqe_loop` returns a `Channel{CqeResult}` and a `Task`.
