@@ -8,6 +8,9 @@ const POLLOUT = 0x0004
 const POLLERR = 0x0008
 const POLLHUP = 0x0010
 const POLLNVAL = 0x0020
+const O_RDONLY = 0x0000
+const O_WRONLY = 0x0001
+const O_RDWR = 0x0002
 const AT_FDCWD = -100
 
 import Dates

@@ -132,6 +132,7 @@ Types
 - `RegisteredBuffers` / `RegisteredFiles` for fixed resources.
 - `BufRing` for buffer selection.
 - `UserDataRegistry` maps `user_data` to Julia objects.
+- `O_RDONLY` / `O_WRONLY` / `O_RDWR` open flags.
 
 Core flow
 - `sqe(ring)` get an SQE (or `nothing`).

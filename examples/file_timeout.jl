@@ -4,8 +4,6 @@ if !Sys.islinux()
     error("io_uring is only supported on Linux.")
 end
 
-const O_RDWR = 0x0002
-
 path, tmp = mktemp()
 write(tmp, "hello")
 close(tmp)
