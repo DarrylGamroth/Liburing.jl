@@ -10,6 +10,8 @@ const POLLHUP = 0x0010
 const POLLNVAL = 0x0020
 const AT_FDCWD = -100
 
+import Dates
+
 @inline function _iscontiguous(buf::AbstractVector{UInt8})
     if hasmethod(Base.iscontiguous, Tuple{typeof(buf)})
         return Base.iscontiguous(buf)
@@ -43,11 +45,35 @@ end
 
 """
     kernel_timespec(sec, nsec=0) -> LiburingC.__kernel_timespec
+    kernel_timespec(timeout::Real) -> LiburingC.__kernel_timespec
+    kernel_timespec(timeout::Dates.Period) -> LiburingC.__kernel_timespec
 
 Construct a kernel timespec for timeout operations.
 """
 kernel_timespec(sec::Integer, nsec::Integer=0) =
     LiburingC.__kernel_timespec(Int64(sec), Clonglong(nsec))
+
+const _NS_PER_SEC = Int64(1_000_000_000)
+
+@inline function _timespec_from_ns(ns::Integer)
+    sec = ns ÷ _NS_PER_SEC
+    nsec = ns % _NS_PER_SEC
+    return kernel_timespec(sec, nsec)
+end
+
+kernel_timespec(timeout::Real) =
+    _timespec_from_ns(round(Int64, timeout * _NS_PER_SEC))
+
+kernel_timespec(timeout::Dates.Period) =
+    _timespec_from_ns(Dates.value(convert(Dates.Nanosecond, timeout)))
+
+struct TimeoutError <: Exception
+    msg::String
+end
+
+TimeoutError(msg::AbstractString="io_uring wait timed out") = TimeoutError(String(msg))
+
+Base.showerror(io::IO, err::TimeoutError) = print(io, err.msg)
 
 struct IOVec
     base::Ptr{Cvoid}
@@ -352,9 +378,24 @@ function drain_results!(ring::Ring; max::Integer=32)
     return results
 end
 
-function wait_cqe!(ring::Ring)
+"""
+    wait_cqe!(ring; timeout=nothing) -> CQE
+
+Wait for a CQE. If `timeout` is provided (seconds or `Dates.Period`), throw
+`TimeoutError` on expiry.
+"""
+function wait_cqe!(ring::Ring; timeout=nothing)
     cqe_ref = Ref{Ptr{LiburingC.io_uring_cqe}}()
-    _check(LiburingC.io_uring_wait_cqe(ring, cqe_ref), :io_uring_wait_cqe)
+    if timeout === nothing
+        _check(LiburingC.io_uring_wait_cqe(ring, cqe_ref), :io_uring_wait_cqe)
+    else
+        ts = Ref(kernel_timespec(timeout))
+        rc = LiburingC.io_uring_wait_cqe_timeout(ring, cqe_ref, ts)
+        if rc == -Base.Libc.ETIME || rc == -Base.Libc.ETIMEDOUT
+            throw(TimeoutError())
+        end
+        _check(rc, :io_uring_wait_cqe_timeout)
+    end
     return CQE(cqe_ref[])
 end
 
@@ -383,13 +424,50 @@ function submit_and_wait_cqes!(ring::Ring, count::Integer)
     return wait_cqes!(ring, count)
 end
 
-function try_wait_cqe!(ring::Ring)
+"""
+    submit_with_timeout!(ring, sqe; timeout, timeout_flags=0, timeout_user_data=nothing) -> SQE
+
+Link a timeout to `sqe`, enqueue the timeout SQE, and submit both operations.
+Returns the timeout SQE.
+"""
+function submit_with_timeout!(ring::Ring, sqe_entry::SQE; timeout, timeout_flags::Integer=0,
+                              timeout_user_data::Union{Nothing, Integer}=nothing)
+    add_sqe_flags!(sqe_entry, LiburingC.IOSQE_IO_LINK)
+    timeout_sqe = sqe(ring)
+    timeout_sqe === nothing && throw(ArgumentError("no SQE available for timeout"))
+    ts = Ref(kernel_timespec(timeout))
+    prep_link_timeout!(timeout_sqe, ts; flags=timeout_flags)
+    if timeout_user_data !== nothing
+        set_data!(timeout_sqe, timeout_user_data)
+    end
+    GC.@preserve ts begin
+        submit!(ring)
+    end
+    return timeout_sqe
+end
+
+"""
+    try_wait_cqe!(ring; timeout=nothing) -> Union{CQE, Nothing}
+
+Non-throwing CQE retrieval. Returns `nothing` if no CQE is available or if the
+timeout expires.
+"""
+function try_wait_cqe!(ring::Ring; timeout=nothing)
     cqe_ref = Ref{Ptr{LiburingC.io_uring_cqe}}()
-    rc = LiburingC.io_uring_peek_cqe(ring, cqe_ref)
-    rc == 0 && return CQE(cqe_ref[])
-    rc == -Base.Libc.EAGAIN && return nothing
-    _check(rc, :io_uring_peek_cqe)
-    return nothing
+    if timeout === nothing
+        rc = LiburingC.io_uring_peek_cqe(ring, cqe_ref)
+        rc == 0 && return CQE(cqe_ref[])
+        rc == -Base.Libc.EAGAIN && return nothing
+        _check(rc, :io_uring_peek_cqe)
+        return nothing
+    end
+    ts = Ref(kernel_timespec(timeout))
+    rc = LiburingC.io_uring_wait_cqe_timeout(ring, cqe_ref, ts)
+    if rc == -Base.Libc.ETIME || rc == -Base.Libc.ETIMEDOUT
+        return nothing
+    end
+    _check(rc, :io_uring_wait_cqe_timeout)
+    return CQE(cqe_ref[])
 end
 
 function seen!(ring::Ring, cqe::CQE)
@@ -748,6 +826,28 @@ Queue a timeout operation. `ts` is a `Ref{LiburingC.__kernel_timespec}`.
 function prep_timeout!(sqe::SQE, ts::Ref{LiburingC.__kernel_timespec}; count::Integer=0, flags::Integer=0)
     LiburingC.io_uring_prep_timeout(sqe.ptr, ts, Cuint(count), Cuint(flags))
     return sqe
+end
+
+function prep_timeout!(sqe::SQE, timeout::Union{Real, Dates.Period}; count::Integer=0, flags::Integer=0)
+    ts = Ref(kernel_timespec(timeout))
+    prep_timeout!(sqe, ts; count=count, flags=flags)
+    return ts
+end
+
+"""
+    prep_link_timeout!(sqe, ts; flags=0)
+
+Queue a linked timeout that will apply to the previous SQE in a chain.
+"""
+function prep_link_timeout!(sqe::SQE, ts::Ref{LiburingC.__kernel_timespec}; flags::Integer=0)
+    LiburingC.io_uring_prep_link_timeout(sqe.ptr, ts, Cuint(flags))
+    return sqe
+end
+
+function prep_link_timeout!(sqe::SQE, timeout::Union{Real, Dates.Period}; flags::Integer=0)
+    ts = Ref(kernel_timespec(timeout))
+    prep_link_timeout!(sqe, ts; flags=flags)
+    return ts
 end
 
 """

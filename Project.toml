@@ -5,10 +5,12 @@ authors = ["Darryl Gamroth <dgamroth@rubus.ca>"]
 
 [deps]
 CEnum = "fa961155-64e5-5f13-b03f-caf6b980ea82"
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
 Liburing_jll = "6524598b-69a8-53ae-b017-622bece5ca95"
 
 [compat]
 CEnum = "0.5"
+Dates = "1"
 Liburing_jll = "2"
 
 [extras]

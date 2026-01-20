@@ -137,7 +137,7 @@ Core flow
 - `prep_*!(sqe, ...)` populate SQE fields.
 - `set_data!(sqe, id)` attach user data.
 - `submit!(ring)` or `submit_and_wait!(ring, n)`.
-- `wait_cqe!(ring)` / `try_wait_cqe!(ring)` retrieve CQEs.
+- `wait_cqe!(ring; timeout=...)` / `try_wait_cqe!(ring; timeout=...)` retrieve CQEs.
 - `seen!(ring, cqe)` mark completion consumed.
 
 Convenience
@@ -145,6 +145,7 @@ Convenience
 - `completions(ring)` iterator over `CqeResult`.
 - `read!(ring, fd, buf)` / `write!(ring, fd, buf)` sync wrappers.
 - `open(ring, path)` returns `UringFile` for Base `read!`/`write`.
+- `submit_with_timeout!(ring, sqe; timeout=...)` links a timeout to an SQE.
 - `register_buffers!`, `register_files!` for fixed resources.
 - `setup_buf_ring`, `select_buffer!` for buffer selection.
 
@@ -164,11 +165,10 @@ results = submit_and_wait_cqes!(ring, 2)
 ### Timeout an operation
 ```julia
 sqe_entry = sqe(ring)
-prep_timeout!(sqe_entry, Ref(kernel_timespec(0, 1)); count=0, flags=0)
-set_data!(sqe_entry, 100)
-submit!(ring)
-res = wait_cqe!(ring)
-seen!(ring, res)
+prep_nop!(sqe_entry)
+submit_with_timeout!(ring, sqe_entry; timeout=0.1)
+cqe = wait_cqe!(ring)
+seen!(ring, cqe)
 ```
 
 ### Cancel by user_data
@@ -201,4 +201,10 @@ for res in ch
     @show res.user_data res.res res.flags
     break
 end
+```
+
+### Wait with a timeout
+```julia
+cqe = try_wait_cqe!(ring; timeout=0.05)
+cqe === nothing || seen!(ring, cqe)
 ```

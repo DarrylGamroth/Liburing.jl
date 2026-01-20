@@ -8,6 +8,8 @@ else
         ring = Ring(2)
         @test isopen(ring)
         @test try_wait_cqe!(ring) === nothing
+        @test try_wait_cqe!(ring; timeout=0.01) === nothing
+        @test_throws Liburing.TimeoutError wait_cqe!(ring; timeout=0.01)
         @test isempty(peek_cqes(ring))
         @test drain_cqes!(ring) == 0
         @test opcode_supported(ring, LiburingC.IORING_OP_NOP) isa Bool
@@ -16,6 +18,22 @@ else
         @test_throws ArgumentError ensure_opcode_supported(ring, 10_000)
         close(ring)
         @test !isopen(ring)
+    end
+
+    @testset "Timeout helpers" begin
+        ring = Ring(2)
+        if opcode_supported(ring, LiburingC.IORING_OP_LINK_TIMEOUT)
+            sqe_entry = sqe(ring)
+            @test sqe_entry !== nothing
+            sqe_entry === nothing && return
+            prep_nop!(sqe_entry)
+            submit_with_timeout!(ring, sqe_entry; timeout=0.1)
+            cqe = wait_cqe!(ring)
+            seen!(ring, cqe)
+            maybe_timeout = try_wait_cqe!(ring; timeout=0.1)
+            maybe_timeout === nothing || seen!(ring, maybe_timeout)
+        end
+        close(ring)
     end
 
     @testset "Prep helpers" begin
