@@ -119,3 +119,86 @@ Liburing.close!(br)
 ## Notes
 - Use `opcode_supported` / `ensure_opcode_supported` to gate kernel features.
 - Prefer `UringFile` (`open(ring, ...)`) for Base-style `read!`/`write`.
+
+## API reference (high level)
+
+Types
+- `Ring(entries)` io_uring instance; `close(ring)` releases resources.
+- `SQE`/`CQE` submission/completion wrappers.
+- `CqeResult` snapshot of `user_data`, `res`, `flags`.
+- `UringFile` `IO` wrapper for `ring` + file descriptor.
+- `CompletionStream` iterator from `completions(ring)`.
+- `RegisteredBuffers` / `RegisteredFiles` for fixed resources.
+- `BufRing` for buffer selection.
+- `UserDataRegistry` maps `user_data` to Julia objects.
+
+Core flow
+- `sqe(ring)` get an SQE (or `nothing`).
+- `prep_*!(sqe, ...)` populate SQE fields.
+- `set_data!(sqe, id)` attach user data.
+- `submit!(ring)` or `submit_and_wait!(ring, n)`.
+- `wait_cqe!(ring)` / `try_wait_cqe!(ring)` retrieve CQEs.
+- `seen!(ring, cqe)` mark completion consumed.
+
+Convenience
+- `start_cqe_loop(ring)` returns a `Channel{CqeResult}` + `Task`.
+- `completions(ring)` iterator over `CqeResult`.
+- `read!(ring, fd, buf)` / `write!(ring, fd, buf)` sync wrappers.
+- `open(ring, path)` returns `UringFile` for Base `read!`/`write`.
+- `register_buffers!`, `register_files!` for fixed resources.
+- `setup_buf_ring`, `select_buffer!` for buffer selection.
+
+## Recipes
+
+### Batch two operations
+```julia
+sqe1 = sqe(ring)
+sqe2 = sqe(ring)
+prep_nop!(sqe1)
+prep_nop!(sqe2)
+set_data!(sqe1, 1)
+set_data!(sqe2, 2)
+results = submit_and_wait_cqes!(ring, 2)
+```
+
+### Timeout an operation
+```julia
+sqe_entry = sqe(ring)
+prep_timeout!(sqe_entry, Ref(kernel_timespec(0, 1)); count=0, flags=0)
+set_data!(sqe_entry, 100)
+submit!(ring)
+res = wait_cqe!(ring)
+seen!(ring, res)
+```
+
+### Cancel by user_data
+```julia
+sqe_entry = sqe(ring)
+prep_cancel!(sqe_entry, 123; flags=0)
+submit!(ring)
+```
+
+### Poll for readiness
+```julia
+sqe_entry = sqe(ring)
+prep_poll_add!(sqe_entry, fd(io), POLLIN | POLLOUT)
+submit!(ring)
+```
+
+### Fixed buffers
+```julia
+buf = Vector{UInt8}(undef, 4096)
+reg = register_buffers!(ring, [buf])
+prep_read!(sqe(ring), fd(io), buf; offset=0)
+submit!(ring)
+unregister_buffers!(reg)
+```
+
+### Use the CQE channel
+```julia
+ch, task = start_cqe_loop(ring)
+for res in ch
+    @show res.user_data res.res res.flags
+    break
+end
+```
