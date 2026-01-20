@@ -837,6 +837,92 @@ function prep_writev!(sqe::SQE, fd::Integer, bufs::AbstractVector{<:AbstractVect
 end
 
 """
+    prep_read_fixed!(sqe, fd, buf; offset=0, buf_index)
+
+Queue a read into a registered buffer. `buf_index` is zero-based and must
+match the index used when registering buffers.
+"""
+function prep_read_fixed!(sqe::SQE, fd::Integer, buf::AbstractVector{UInt8}; offset::Integer=0, buf_index::Integer)
+    buf_index < 0 && throw(ArgumentError("buf_index must be >= 0"))
+    LiburingC.io_uring_prep_read_fixed(
+        sqe.ptr,
+        Cint(fd),
+        _buf_ptr(buf),
+        Cuint(length(buf)),
+        _U64(offset),
+        Cint(buf_index),
+    )
+    return sqe
+end
+
+"""
+    prep_read_fixed!(sqe, fd, reg::RegisteredBuffers; offset=0, buf_index, len=length(buf))
+
+Queue a read into a registered buffer referenced by `buf_index` (zero-based).
+"""
+function prep_read_fixed!(sqe::SQE, fd::Integer, reg::RegisteredBuffers; offset::Integer=0,
+                          buf_index::Integer, len::Union{Nothing, Integer}=nothing)
+    buf_index < 0 && throw(ArgumentError("buf_index must be >= 0"))
+    idx = buf_index + 1
+    idx > length(reg.buffers) && throw(ArgumentError("buf_index out of range"))
+    buf = reg.buffers[idx]
+    nbytes = len === nothing ? length(buf) : len
+    nbytes < 0 && throw(ArgumentError("len must be >= 0"))
+    LiburingC.io_uring_prep_read_fixed(
+        sqe.ptr,
+        Cint(fd),
+        _buf_ptr(buf),
+        Cuint(nbytes),
+        _U64(offset),
+        Cint(buf_index),
+    )
+    return sqe
+end
+
+"""
+    prep_write_fixed!(sqe, fd, buf; offset=0, buf_index)
+
+Queue a write from a registered buffer. `buf_index` is zero-based and must
+match the index used when registering buffers.
+"""
+function prep_write_fixed!(sqe::SQE, fd::Integer, buf::AbstractVector{UInt8}; offset::Integer=0, buf_index::Integer)
+    buf_index < 0 && throw(ArgumentError("buf_index must be >= 0"))
+    LiburingC.io_uring_prep_write_fixed(
+        sqe.ptr,
+        Cint(fd),
+        _buf_ptr(buf),
+        Cuint(length(buf)),
+        _U64(offset),
+        Cint(buf_index),
+    )
+    return sqe
+end
+
+"""
+    prep_write_fixed!(sqe, fd, reg::RegisteredBuffers; offset=0, buf_index, len=length(buf))
+
+Queue a write from a registered buffer referenced by `buf_index` (zero-based).
+"""
+function prep_write_fixed!(sqe::SQE, fd::Integer, reg::RegisteredBuffers; offset::Integer=0,
+                           buf_index::Integer, len::Union{Nothing, Integer}=nothing)
+    buf_index < 0 && throw(ArgumentError("buf_index must be >= 0"))
+    idx = buf_index + 1
+    idx > length(reg.buffers) && throw(ArgumentError("buf_index out of range"))
+    buf = reg.buffers[idx]
+    nbytes = len === nothing ? length(buf) : len
+    nbytes < 0 && throw(ArgumentError("len must be >= 0"))
+    LiburingC.io_uring_prep_write_fixed(
+        sqe.ptr,
+        Cint(fd),
+        _buf_ptr(buf),
+        Cuint(nbytes),
+        _U64(offset),
+        Cint(buf_index),
+    )
+    return sqe
+end
+
+"""
     prep_openat!(sqe, dfd, path; flags=0, mode=0) -> Vector{UInt8}
 
 Queue an openat operation. Returns a NUL-terminated path buffer that must be

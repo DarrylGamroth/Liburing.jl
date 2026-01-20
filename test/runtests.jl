@@ -140,6 +140,13 @@ else
         buf = Vector{UInt8}(undef, 8)
         reg = register_buffers!(ring, [buf])
         @test reg.active
+        sqe_entry = sqe(ring)
+        @test sqe_entry !== nothing
+        if sqe_entry !== nothing
+            prep_read_fixed!(sqe_entry, 0, reg; buf_index=0)
+            prep_write_fixed!(sqe_entry, 1, reg; buf_index=0)
+            @test_throws ArgumentError prep_write_fixed!(sqe_entry, 1, reg; buf_index=-1)
+        end
         unregister_buffers!(reg)
         @test !reg.active
         io = open("/dev/null", "r")

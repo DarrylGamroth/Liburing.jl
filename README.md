@@ -118,6 +118,13 @@ unregister_buffers!(reg)
 unregister_files!(regf)
 ```
 
+Fixed buffer I/O can then use `prep_*_fixed!`:
+
+```julia
+sqe_entry = sqe(ring)
+prep_write_fixed!(sqe_entry, fd(io), reg; buf_index=0)
+```
+
 ## Poll, timeouts, cancellation
 
 ```julia
