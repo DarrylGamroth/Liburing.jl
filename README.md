@@ -134,7 +134,7 @@ Types
 - `UserDataRegistry` maps `user_data` to Julia objects.
 - Open flags: `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_EXCL`, `O_TRUNC`,
   `O_APPEND`, `O_NONBLOCK`, `O_DSYNC`, `O_SYNC`, `O_DIRECT`, `O_DIRECTORY`,
-  `O_NOFOLLOW`, `O_CLOEXEC`.
+  `O_NOFOLLOW`, `O_LARGEFILE`, `O_TMPFILE`, `O_CLOEXEC`.
 
 Core flow
 - `sqe(ring)` get an SQE (or `nothing`).

@@ -20,9 +20,12 @@ const O_DSYNC = 0x1000
 const O_DIRECT = 0x4000
 const O_DIRECTORY = 0x10000
 const O_NOFOLLOW = 0x20000
+const O_LARGEFILE = 0x8000
 const O_CLOEXEC = 0x80000
 const __O_SYNC = 0x100000
 const O_SYNC = __O_SYNC | O_DSYNC
+const __O_TMPFILE = 0x400000
+const O_TMPFILE = __O_TMPFILE | O_DIRECTORY
 const AT_FDCWD = -100
 
 import Dates
