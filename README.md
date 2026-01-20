@@ -119,7 +119,7 @@ Liburing.close!(br)
 ## Notes
 - Use `opcode_supported` / `ensure_opcode_supported` to gate kernel features.
 - Prefer `UringFile` (`open(ring, ...)`) for Base-style `read!`/`write`.
-- See `examples/link_timeout.jl` for a runnable timeout demo.
+- See `examples/link_timeout.jl` and `examples/file_timeout.jl` for runnable timeout demos.
 
 ## API reference (high level)
 
