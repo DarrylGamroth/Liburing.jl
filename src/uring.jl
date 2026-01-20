@@ -8,6 +8,24 @@ const POLLOUT = 0x0004
 const POLLERR = 0x0008
 const POLLHUP = 0x0010
 const POLLNVAL = 0x0020
+const IORING_SETUP_IOPOLL = LiburingC.IORING_SETUP_IOPOLL
+const IORING_SETUP_SQPOLL = LiburingC.IORING_SETUP_SQPOLL
+const IORING_SETUP_SQ_AFF = LiburingC.IORING_SETUP_SQ_AFF
+const IORING_SETUP_CQSIZE = LiburingC.IORING_SETUP_CQSIZE
+const IORING_SETUP_CLAMP = LiburingC.IORING_SETUP_CLAMP
+const IORING_SETUP_ATTACH_WQ = LiburingC.IORING_SETUP_ATTACH_WQ
+const IORING_SETUP_R_DISABLED = LiburingC.IORING_SETUP_R_DISABLED
+const IORING_SETUP_SUBMIT_ALL = LiburingC.IORING_SETUP_SUBMIT_ALL
+const IORING_SETUP_COOP_TASKRUN = LiburingC.IORING_SETUP_COOP_TASKRUN
+const IORING_SETUP_TASKRUN_FLAG = LiburingC.IORING_SETUP_TASKRUN_FLAG
+const IORING_SETUP_SQE128 = LiburingC.IORING_SETUP_SQE128
+const IORING_SETUP_CQE32 = LiburingC.IORING_SETUP_CQE32
+const IORING_SETUP_SINGLE_ISSUER = LiburingC.IORING_SETUP_SINGLE_ISSUER
+const IORING_SETUP_DEFER_TASKRUN = LiburingC.IORING_SETUP_DEFER_TASKRUN
+const IORING_SETUP_NO_MMAP = LiburingC.IORING_SETUP_NO_MMAP
+const IORING_SETUP_REGISTERED_FD_ONLY = LiburingC.IORING_SETUP_REGISTERED_FD_ONLY
+const IORING_SETUP_NO_SQARRAY = LiburingC.IORING_SETUP_NO_SQARRAY
+const IORING_SETUP_HYBRID_IOPOLL = LiburingC.IORING_SETUP_HYBRID_IOPOLL
 const O_RDONLY = 0x0000
 const O_WRONLY = 0x0001
 const O_RDWR = 0x0002
@@ -134,17 +152,114 @@ mutable struct UringFile <: IO
 end
 
 """
-    Ring(entries; flags=0, params=nothing)
+    RingParams
+
+Wrapper around `io_uring_params` for high-level configuration.
+"""
+struct RingParams
+    ref::Base.RefValue{LiburingC.io_uring_params}
+end
+
+@inline function _zero_sq_offsets()
+    return LiburingC.io_sqring_offsets(
+        _U32(0), _U32(0), _U32(0), _U32(0), _U32(0), _U32(0), _U32(0), _U32(0), _U64(0)
+    )
+end
+
+@inline function _zero_cq_offsets()
+    return LiburingC.io_cqring_offsets(
+        _U32(0), _U32(0), _U32(0), _U32(0), _U32(0), _U32(0), _U32(0), _U32(0), _U64(0)
+    )
+end
+
+function _build_params(; flags::Integer=0, cq_entries::Integer=0, sq_thread_cpu::Integer=0, sq_thread_idle::Integer=0)
+    return LiburingC.io_uring_params(
+        _U32(0),
+        _U32(cq_entries),
+        _U32(flags),
+        _U32(sq_thread_cpu),
+        _U32(sq_thread_idle),
+        _U32(0),
+        _U32(0),
+        (_U32(0), _U32(0), _U32(0)),
+        _zero_sq_offsets(),
+        _zero_cq_offsets(),
+    )
+end
+
+"""
+    ring_params(; sqpoll=false, sqpoll_idle_ms=0, sq_thread_cpu=nothing,
+                 iopoll=false, cq_entries=0, flags=0) -> RingParams
+
+Build high-level `io_uring_params` without touching `LiburingC` in user code.
+"""
+function ring_params(; sqpoll::Bool=false, sqpoll_idle_ms::Integer=0,
+                     sq_thread_cpu::Union{Nothing, Integer}=nothing,
+                     iopoll::Bool=false, cq_entries::Integer=0, flags::Integer=0)
+    sqpoll_idle_ms < 0 && throw(ArgumentError("sqpoll_idle_ms must be >= 0"))
+    cq_entries < 0 && throw(ArgumentError("cq_entries must be >= 0"))
+    if sq_thread_cpu !== nothing && sq_thread_cpu < 0
+        throw(ArgumentError("sq_thread_cpu must be >= 0"))
+    end
+    flags < 0 && throw(ArgumentError("flags must be >= 0"))
+
+    setup_flags = _U32(flags)
+    sqpoll && (setup_flags |= IORING_SETUP_SQPOLL)
+    iopoll && (setup_flags |= IORING_SETUP_IOPOLL)
+    if sq_thread_cpu !== nothing
+        setup_flags |= IORING_SETUP_SQ_AFF
+    end
+    if cq_entries > 0
+        setup_flags |= IORING_SETUP_CQSIZE
+    end
+    if sqpoll_idle_ms > 0 && (setup_flags & IORING_SETUP_SQPOLL) == 0
+        throw(ArgumentError("sqpoll_idle_ms requires sqpoll=true or IORING_SETUP_SQPOLL in flags"))
+    end
+    if sq_thread_cpu !== nothing && (setup_flags & IORING_SETUP_SQPOLL) == 0
+        throw(ArgumentError("sq_thread_cpu requires sqpoll=true or IORING_SETUP_SQPOLL in flags"))
+    end
+
+    params = _build_params(
+        flags=setup_flags,
+        cq_entries=cq_entries,
+        sq_thread_cpu=sq_thread_cpu === nothing ? 0 : sq_thread_cpu,
+        sq_thread_idle=sqpoll_idle_ms,
+    )
+    return RingParams(Ref(params))
+end
+
+"""
+    Ring(entries; flags=0, params=nothing, sqpoll=false, sqpoll_idle_ms=0,
+         sq_thread_cpu=nothing, iopoll=false, cq_entries=0)
 
 Create and initialize an io_uring instance. If `params` is provided, it must be
-`Ref{LiburingC.io_uring_params}` and will be updated by liburing.
+`Ref{LiburingC.io_uring_params}` or `RingParams` and will be updated by liburing.
 """
-function Ring(entries::Integer; flags::Integer=0, params::Union{Nothing, Ref{LiburingC.io_uring_params}}=nothing)
+function Ring(entries::Integer; flags::Integer=0,
+              params::Union{Nothing, RingParams, Ref{LiburingC.io_uring_params}}=nothing,
+              sqpoll::Bool=false, sqpoll_idle_ms::Integer=0,
+              sq_thread_cpu::Union{Nothing, Integer}=nothing,
+              iopoll::Bool=false, cq_entries::Integer=0)
+    use_params = sqpoll || iopoll || cq_entries != 0 || sq_thread_cpu !== nothing || sqpoll_idle_ms != 0
+    if params !== nothing && use_params
+        throw(ArgumentError("params cannot be combined with sqpoll/iopoll/cq_entries keywords"))
+    end
+    if params === nothing && use_params
+        params = ring_params(
+            sqpoll=sqpoll,
+            sqpoll_idle_ms=sqpoll_idle_ms,
+            sq_thread_cpu=sq_thread_cpu,
+            iopoll=iopoll,
+            cq_entries=cq_entries,
+            flags=flags,
+        )
+    end
     ring_ref = Ref{LiburingC.io_uring}()
     if params === nothing
         _check(LiburingC.io_uring_queue_init(Cuint(entries), ring_ref, Cuint(flags)), :io_uring_queue_init)
     else
-        _check(LiburingC.io_uring_queue_init_params(Cuint(entries), ring_ref, params), :io_uring_queue_init_params)
+        params_ref = params isa RingParams ? params.ref : params
+        _check(LiburingC.io_uring_queue_init_params(Cuint(entries), ring_ref, params_ref), :io_uring_queue_init_params)
     end
     ring = Ring(ring_ref, false)
     finalizer(close!, ring)

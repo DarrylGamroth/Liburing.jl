@@ -20,6 +20,26 @@ else
         @test !isopen(ring)
     end
 
+    @testset "Ring params builder" begin
+        params = ring_params(
+            sqpoll=true,
+            sqpoll_idle_ms=1,
+            sq_thread_cpu=2,
+            iopoll=true,
+            cq_entries=64,
+        )
+        p = params.ref[]
+        @test (p.flags & LiburingC.IORING_SETUP_SQPOLL) != 0
+        @test (p.flags & LiburingC.IORING_SETUP_IOPOLL) != 0
+        @test (p.flags & LiburingC.IORING_SETUP_SQ_AFF) != 0
+        @test (p.flags & LiburingC.IORING_SETUP_CQSIZE) != 0
+        @test p.cq_entries == 64
+        @test p.sq_thread_cpu == 2
+        @test p.sq_thread_idle == 1
+        @test_throws ArgumentError ring_params(sqpoll=false, sqpoll_idle_ms=1)
+        @test_throws ArgumentError Ring(2; params=ring_params(), sqpoll=true)
+    end
+
     @testset "Timeout helpers" begin
         ring = Ring(2)
         if opcode_supported(ring, LiburingC.IORING_OP_LINK_TIMEOUT)

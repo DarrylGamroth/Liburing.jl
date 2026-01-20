@@ -20,6 +20,26 @@ close(io)
 close(ring)
 ```
 
+## Ring params (high level)
+
+```julia
+params = ring_params(
+    sqpoll=true,
+    sqpoll_idle_ms=200,
+    sq_thread_cpu=2,
+    iopoll=false,
+    cq_entries=2048,
+)
+
+ring = Ring(1024; params=params)
+```
+
+You can also pass the same knobs directly to `Ring`:
+
+```julia
+ring = Ring(1024; sqpoll=true, sqpoll_idle_ms=200, sq_thread_cpu=2, cq_entries=2048)
+```
+
 ## Async with a CQE channel
 
 `start_cqe_loop` returns a `Channel{CqeResult}` and a `Task`.
@@ -128,6 +148,7 @@ Types
 - `SQE`/`CQE` submission/completion wrappers.
 - `CqeResult` snapshot of `user_data`, `res`, `flags`.
 - `UringFile` `IO` wrapper for `ring` + file descriptor.
+- `RingParams` high-level `io_uring_params` wrapper from `ring_params`.
 - `CompletionStream` iterator from `completions(ring)`.
 - `RegisteredBuffers` / `RegisteredFiles` for fixed resources.
 - `BufRing` for buffer selection.
@@ -135,6 +156,8 @@ Types
 - Open flags: `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_EXCL`, `O_TRUNC`,
   `O_APPEND`, `O_NONBLOCK`, `O_DSYNC`, `O_SYNC`, `O_DIRECT`, `O_DIRECTORY`,
   `O_NOFOLLOW`, `O_LARGEFILE`, `O_TMPFILE`, `O_CLOEXEC`.
+- Setup flags: `IORING_SETUP_SQPOLL`, `IORING_SETUP_IOPOLL`, `IORING_SETUP_SQ_AFF`,
+  `IORING_SETUP_CQSIZE`, `IORING_SETUP_SQE128`, `IORING_SETUP_CQE32`, ...
 
 Core flow
 - `sqe(ring)` get an SQE (or `nothing`).
